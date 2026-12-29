@@ -1141,6 +1141,16 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
         *s.last_selection.borrow_mut() = wanted;
         return;
     }
+    // A shortcut filtered out after its target was read must not come back through the suggested name as a typed file.
+    if s.req.mode == Mode::Open && wanted.len() < s.last_selection.borrow().len()
+        && s.last_selection.borrow().iter().any(|p| ws.active_view().read(cx).hides_picker_link(p))
+    {
+        let previous = s.last_selection.replace(wanted.clone());
+        if s.name.read(cx).value().as_str() == names_text(&previous) {
+            s.name.update(cx, |st, cx| st.set_value(names_text(&wanted), window, cx));
+        }
+        return;
+    }
     if wanted.is_empty() || *s.last_selection.borrow() == wanted {
         return;
     }

@@ -43,6 +43,7 @@ pub(crate) mod prop_cols;
 mod list_ime;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
+mod picker_links;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 mod swipe;
@@ -2452,6 +2453,7 @@ pub struct FolderView {
     pending_rename: bool,
     /// Shown by the Open/Save dialog: opening a file picks it instead.
     picking: bool,
+    picker_links: picker_links::Targets,
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
@@ -3073,6 +3075,7 @@ impl FolderView {
             reselect_many: None,
             pending_rename: false,
             picking: false,
+            picker_links: Default::default(),
             query_by_filter: false,
             typed_query: String::new(),
             choices: Default::default(),
@@ -3644,7 +3647,9 @@ impl FolderView {
         let Location::Path(dir) = self.location() else { return };
         let (dir, filter, sort) = (dir.clone(), self.column_filter(), self.sort);
         let shown = filter.prepare();
-        let mut rows: Vec<Entry> = self.entries.iter().filter(|e| shown.accepts(e)).cloned().collect();
+        let mut rows: Vec<Entry> = self.entries.iter().enumerate()
+            .filter(|(i, e)| shown.accepts(e) && self.picker_links.keeps(*i as u32, e, &filter))
+            .map(|(_, e)| e.clone()).collect();
         rows.sort_by(|a, b| sort.compare(a, b));
         self.column_reads.forget(&dir);
         self.column_cache.insert(dir, Arc::new(rows));
@@ -3703,6 +3708,7 @@ impl FolderView {
                 }
                 None => {
                     let _ = rf_win::list_dir(&d2, SIDE_COLUMN_BATCH, &|| false, &mut |b| v.extend(b));
+                    picker_links::filter_column(&mut v, &d2, &shown);
                 }
             }
             let shown = shown.prepare();
@@ -5021,6 +5027,7 @@ impl FolderView {
             self.nav_anim = None;
             self.soft_pending = None;
             Arc::make_mut(&mut self.entries).clear();
+            self.picker_links = Default::default();
             self.entries_gen += 1;
             self.grouped_at = 0;
             self.photo_aspects.clear();
@@ -5728,6 +5735,9 @@ impl FolderView {
                 }
             }
         }
+        if done {
+            self.read_picker_links(cx);
+        }
         // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
         if done && self.try_install_view(view) {
             // sorted on the listing thread
@@ -6075,6 +6085,7 @@ impl FolderView {
         }
         self.entries = Arc::new(new_entries);
         self.entries_gen += 1;
+        self.read_picker_links(cx);
         // A watcher patch or reload updated this folder; drop any cached side-column copy so going back to its parent shows the new list (issue 3818).
         if let Some(dir) = self.location().path().map(Path::to_path_buf) {
             self.forget_column(&dir);
@@ -6207,12 +6218,17 @@ impl FolderView {
                     compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
             };
-            match self.filter.picks.tagged_paths() {
-                Some(paths) => {
-                    let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged);
-                    view_of_kept(&self.entries, view.sorted, Some(&tagged), &self.filter, self.sort, self.sort_then, self.group, extra)
-                }
-                None => view,
+            let tagged = self.filter.picks.tagged_paths();
+            if tagged.is_some() || self.picker_links.active() {
+                let keep = |i: u32| {
+                    let e = &self.entries[i as usize];
+                    self.picker_links.keeps(i, e, &self.filter) && (e.is_dir() || tagged.is_none_or(|paths| {
+                        self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged)
+                    }))
+                };
+                view_of_kept(&self.entries, view.sorted, Some(&keep), &self.filter, self.sort, self.sort_then, self.group, extra)
+            } else {
+                view
             }
         };
         self.install_view(view);
@@ -6368,7 +6384,13 @@ impl FolderView {
                     && !self.group.needs_extra()
                     && self.filter.picks.tagged_paths().is_none() =>
             {
-                self.install_view(v);
+                if self.picker_links.active() {
+                    // The listing thread knew the sort order before we knew which shortcuts to keep.
+                    self.sorted_cache = Some((self.sort, self.entries_gen, v.sorted));
+                    self.rebuild_visible();
+                } else {
+                    self.install_view(v);
+                }
                 true
             }
             _ => false,
@@ -10885,6 +10907,9 @@ impl FolderView {
         if self.filter.patterns != patterns || self.filter.folders_only != folders_only {
             self.filter.patterns = patterns;
             self.filter.folders_only = folders_only;
+            if !self.loading && !self.picker_links.active() {
+                self.read_picker_links(cx);
+            }
             self.rebuild_visible();
             cx.notify();
         }
