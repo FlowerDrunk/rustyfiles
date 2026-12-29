@@ -149,6 +149,17 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     }
 }
 
+/// The target name and folder bit for an Open/Save filter. Use the attributes recorded in the link so that listing a
+/// desktop full of shortcuts never has to visit their targets (which may be on disconnected drives).
+pub fn filter_target(path: &Path) -> Option<(PathBuf, bool)> {
+    let (link, _file) = load_link(path).ok()?;
+    let mut buf = vec![0u16; 32768];
+    let mut fd = WIN32_FIND_DATAW::default();
+    unsafe { link.GetPath(&mut buf, &mut fd, 0).ok()? };
+    let target = from_wide(&buf);
+    (!target.is_empty()).then(|| (target.into(), fd.dwFileAttributes & rf_core::entry::attrs::DIRECTORY != 0))
+}
+
 /// The desktop-absolute parsing name of a `.lnk` target's ID list (for shell targets such as `::{2559A1F3-...}` that have no
 /// file-system path), when readable.
 pub(crate) fn target_parsing_name(path: &Path) -> Option<String> {
