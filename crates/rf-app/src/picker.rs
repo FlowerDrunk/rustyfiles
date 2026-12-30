@@ -117,6 +117,9 @@ fn is_pick_pipe(pipe: &str) -> bool {
 pub fn begin(pipe: String, cx: &mut App) {
     if !is_pick_pipe(&pipe) {
         log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
+        if crate::background::one_shot() {
+            crate::last_window::settle(cx, true);
+        }
         return;
     }
     let task = cx.background_spawn(async move {
@@ -133,9 +136,20 @@ pub fn begin(pipe: String, cx: &mut App) {
                     resolve_start_folder(candidates, |p, limit| crate::is_dir_bounded(p.to_path_buf(), limit))
                 })
                 .await;
-            cx.update(|cx| open_window(f, req, start, cx));
+            cx.update(|cx| {
+                if !open_window(f, req, start, cx) && crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
         }
-        Err(e) => log::warn!("picker request: {e}"),
+        Err(e) => {
+            log::warn!("picker request: {e}");
+            let _ = cx.update(|cx| {
+                if crate::background::one_shot() {
+                    crate::last_window::settle(cx, true);
+                }
+            });
+        }
     })
     .detach();
 }
@@ -636,7 +650,7 @@ fn finished_folder(mode: Mode, paths: &[PathBuf]) -> Option<PathBuf> {
     if mode == Mode::Folder || first.is_dir() { Some(first.clone()) } else { first.parent().map(Path::to_path_buf) }
 }
 
-fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
+fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool {
     crate::preview_trace::process_facts("picker: window requested");
     let title = {
         let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
@@ -819,7 +833,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         Ok(picker) => picker,
         Err(e) => {
             log::error!("picker window: {e:#}");
-            return;
+            return false;
         }
     };
     // The app that asked can go away while its dialog is up (it crashed, or was ended): its window goes with it, and the dialog
@@ -902,6 +916,7 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) {
         }
     })
     .detach();
+    true
 }
 
 /// Whether the picker's startup retry loop should keep pulling the dialog back to the front.
@@ -1252,9 +1267,9 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
         let text = s.name.read(cx).value().trim().to_string();
         if let Some(link) = typed_shortcut(dir.as_deref(), &text).filter(|l| l.is_file()) {
             cx.spawn_in(window, async move |ws, cx| {
-                let folder = cx.background_executor().spawn(async move { crate::folder_view::shortcut_folder(&link) }).await;
+                let folder = cx.background_executor().spawn(async move { crate::folder_view::picker_shortcut_location(&link) }).await;
                 let _ = ws.update_in(cx, |ws, window, cx| match folder {
-                    Some(to) => open_typed_folder(ws, &s, to, window, cx),
+                    Some(to) => open_typed_location(ws, &s, to, window, cx),
                     None => accept_as_typed(ws, window, cx),
                 });
             })
@@ -1287,7 +1302,11 @@ fn select_name(name: &Entity<InputState>, window: &mut Window, cx: &mut App) {
 
 /// Goes to a folder named in the name box.
 fn open_typed_folder(ws: &mut Workspace, s: &PickSession, to: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
-    ws.active_view().update(cx, |v, cx| v.navigate(Location::Path(to), cx));
+    open_typed_location(ws, s, Location::Path(to), window, cx);
+}
+
+fn open_typed_location(ws: &mut Workspace, s: &PickSession, to: Location, window: &mut Window, cx: &mut Context<Workspace>) {
+    ws.active_view().update(cx, |v, cx| v.navigate(to, cx));
     let name = name_after_folder(&s.req, s.filter_ix.get());
     let back = !name.is_empty();
     s.name.update(cx, |st, cx| st.set_value(name, window, cx));
